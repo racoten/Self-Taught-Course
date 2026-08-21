@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AceLdr - Memory Evasion Masterclass</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🖥️</text></svg>">
+<style>
+:root {
+  --bg: #080b12;
+  --surface: #0f1320;
+  --surface2: #161b2e;
+  --border: #1e2740;
+  --text: #e2e8f0;
+  --dim: #64748b;
+  --accent: #00d4ff;
+  --accent2: #7c3aed;
+  --gradient: linear-gradient(135deg, #00d4ff, #7c3aed);
+  --code-font: 'Cascadia Code', 'Fira Code', monospace;
+}
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: var(--bg); color: var(--text); font-family: 'Segoe UI', system-ui, sans-serif; min-height: 100vh; overflow-x: hidden; }
+::selection { background: var(--accent); color: var(--bg); }
+::-webkit-scrollbar { width: 8px; }
+::-webkit-scrollbar-track { background: var(--bg); }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+
+.bg-grid {
+  position: fixed; inset: 0;
+  background-image: linear-gradient(rgba(255,255,255,.02) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.02) 1px, transparent 1px);
+  background-size: 60px 60px; pointer-events: none; z-index: 0;
+}
+.bg-glow { position: fixed; width: 500px; height: 500px; border-radius: 50%; filter: blur(150px); opacity: .08; pointer-events: none; z-index: 0; }
+.bg-glow.g1 { background: #00d4ff; top: -200px; right: -100px; }
+.bg-glow.g2 { background: #7c3aed; bottom: -200px; left: -100px; }
+
+.back-link { position: relative; z-index: 1; display: inline-block; padding: 20px 30px; color: var(--dim); text-decoration: none; font-size: .85rem; transition: color .2s; }
+.back-link:hover { color: var(--accent); }
+
+header { position: relative; z-index: 1; text-align: center; padding: 20px 20px 10px; }
+header h1 { font-size: 2.4rem; font-weight: 800; background: var(--gradient); background-size: 300% 300%; -webkit-background-clip: text; -webkit-text-fill-color: transparent; animation: gradientShift 8s ease infinite; }
+@keyframes gradientShift { 0%,100%{background-position:0% 50%} 50%{background-position:100% 50%} }
+header .tagline { color: var(--dim); font-size: .95rem; margin-top: 8px; font-family: var(--code-font); }
+header .separator { width: 80px; height: 3px; background: var(--gradient); margin: 24px auto 0; border-radius: 2px; }
+
+.course-meta { position: relative; z-index: 1; display: flex; justify-content: center; gap: 30px; padding: 24px 20px; flex-wrap: wrap; }
+.meta-badge { text-align: center; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px 24px; min-width: 120px; }
+.meta-badge .val { font-size: 1.4rem; font-weight: 800; font-family: var(--code-font); background: var(--gradient); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+.meta-badge .lbl { font-size: .7rem; color: var(--dim); text-transform: uppercase; letter-spacing: 1px; margin-top: 4px; }
+
+.desc { position: relative; z-index: 1; max-width: 700px; margin: 20px auto; padding: 0 30px; text-align: center; color: #94a3b8; font-size: .92rem; line-height: 1.7; }
+
+.modules-grid { position: relative; z-index: 1; display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 20px; max-width: 1000px; margin: 30px auto; padding: 0 30px 60px; }
+
+.module-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 24px; text-decoration: none; color: inherit; display: block; transition: transform .3s, border-color .3s, box-shadow .3s; position: relative; overflow: hidden; }
+.module-card:hover { transform: translateY(-4px); border-color: var(--accent); box-shadow: 0 12px 40px -10px rgba(0, 212, 255, .15); }
+.module-card .num { position: absolute; top: 16px; right: 20px; font-size: 2rem; font-weight: 900; font-family: var(--code-font); opacity: .08; color: var(--accent); }
+.module-card .diff { display: inline-block; padding: 3px 10px; border-radius: 12px; font-size: .68rem; font-weight: 700; margin-bottom: 12px; text-transform: uppercase; letter-spacing: .5px; }
+.module-card .diff.easy { background: #10b98125; color: #10b981; }
+.module-card .diff.med { background: #f59e0b25; color: #f59e0b; }
+.module-card .diff.hard { background: #ef444425; color: #ef4444; }
+.module-card h3 { font-size: 1.1rem; margin-bottom: 8px; color: var(--text); }
+.module-card p { font-size: .82rem; color: var(--dim); line-height: 1.5; margin: 0; }
+
+.refs { position: relative; z-index: 1; max-width: 1000px; margin: 0 auto 40px; padding: 0 30px; }
+.refs-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 28px; }
+.refs-card h3 { color: var(--accent); font-size: 1.1rem; margin-bottom: 15px; }
+.refs-card ul { list-style: none; padding: 0; margin: 0; }
+.refs-card li { padding: 6px 0; font-size: .85rem; color: #94a3b8; }
+.refs-card li strong { color: var(--text); }
+.refs-card li code { background: var(--surface2); padding: 2px 8px; border-radius: 4px; font-family: var(--code-font); font-size: .8em; color: var(--accent); }
+
+footer { position: relative; z-index: 1; text-align: center; padding: 20px; color: var(--dim); font-size: .75rem; font-family: var(--code-font); border-top: 1px solid var(--border); max-width: 1000px; margin: 0 auto; }
+
+@media (max-width: 500px) {
+  header h1 { font-size: 1.6rem; }
+  .modules-grid { grid-template-columns: 1fr; padding: 0 16px 40px; }
+  .course-meta { gap: 12px; }
+  .meta-badge { padding: 12px 16px; min-width: 90px; }
+}
+</style>
+</head>
+<body>
+
+<div class="bg-grid"></div>
+<div class="bg-glow g1"></div>
+<div class="bg-glow g2"></div>
+
+<a href="../../index.html" class="back-link">&larr; Back to Dashboard</a>
+
+<header>
+  <h1>AceLdr</h1>
+  <p class="tagline">// Memory Evasion Masterclass</p>
+  <div class="separator"></div>
+</header>
+
+<div class="course-meta">
+  <div class="meta-badge"><div class="val">9</div><div class="lbl">Modules</div></div>
+  <div class="meta-badge"><div class="val">C</div><div class="lbl">Language</div></div>
+  <div class="meta-badge"><div class="val">ASM</div><div class="lbl">Assembly</div></div>
+  <div class="meta-badge"><div class="val">3</div><div class="lbl">Difficulty Tiers</div></div>
+</div>
+
+<p class="desc">Deep dive into reflective DLL loading, return address spoofing, IAT hooking, and the FOLIAGE sleep mask. Master Windows memory internals from PE parsing to full evasion chains. By <strong>kyleavery</strong> &mdash; presented at DEF CON 30.</p>
+
+<div class="modules-grid">
+
+  <a href="modules/module1.html" class="module-card">
+    <span class="num">01</span>
+    <span class="diff easy">Beginner</span>
+    <h3>Windows Memory 101</h3>
+    <p>Virtual memory, page protections, memory APIs, the Windows heap, and why scanners care about RWX.</p>
+  </a>
+
+  <a href="modules/module2.html" class="module-card">
+    <span class="num">02</span>
+    <span class="diff easy">Beginner</span>
+    <h3>The PE File Format</h3>
+    <p>DOS headers, NT headers, sections, the IAT, and base relocations. Everything AceLdr manually parses.</p>
+  </a>
+
+  <a href="modules/module3.html" class="module-card">
+    <span class="num">03</span>
+    <span class="diff easy">Beginner</span>
+    <h3>PEB Walking &amp; API Hashing</h3>
+    <p>Finding any Windows API at runtime without a single import. PEB traversal and DJB2 hashing.</p>
+  </a>
+
+  <a href="modules/module4.html" class="module-card">
+    <span class="num">04</span>
+    <span class="diff med">Intermediate</span>
+    <h3>Reflective DLL Loading</h3>
+    <p>Loading a DLL without Windows knowing. Thread hijacking, section mapping, and Beacon initialization.</p>
+  </a>
+
+  <a href="modules/module5.html" class="module-card">
+    <span class="num">05</span>
+    <span class="diff med">Intermediate</span>
+    <h3>Position-Independent Code</h3>
+    <p>GetIp trick, OFFSET macro, linker scripts, and the ACELDR end marker. Code that works at any address.</p>
+  </a>
+
+  <a href="modules/module6.html" class="module-card">
+    <span class="num">06</span>
+    <span class="diff med">Intermediate</span>
+    <h3>IAT Hooking &amp; Heap Redirection</h3>
+    <p>Intercepting 6 function calls by rewriting the IAT. Private heap isolation from scanners.</p>
+  </a>
+
+  <a href="modules/module7.html" class="module-card">
+    <span class="num">07</span>
+    <span class="diff hard">Advanced</span>
+    <h3>Return Address Spoofing</h3>
+    <p>JMP [RBX] gadgets, trampoline chains, and making API calls look legitimate on the stack.</p>
+  </a>
+
+  <a href="modules/module8.html" class="module-card">
+    <span class="num">08</span>
+    <span class="diff hard">Advanced</span>
+    <h3>FOLIAGE Sleep Masking</h3>
+    <p>The crown jewel: 10-step APC chain, RC4 encryption, thread context spoofing during sleep.</p>
+  </a>
+
+  <a href="modules/module9.html" class="module-card">
+    <span class="num">09</span>
+    <span class="diff hard">Advanced</span>
+    <h3>Full Chain &amp; CS Integration</h3>
+    <p>Build pipeline, Aggressor scripts, malleable C2 profiles, and the complete lifecycle.</p>
+  </a>
+
+</div>
+
+<div class="refs">
+  <div class="refs-card">
+    <h3>References &amp; Resources</h3>
+    <ul>
+      <li><strong>AceLdr Repository</strong> &mdash; <code>github.com/kyleavery/AceLdr</code></li>
+      <li><strong>FOLIAGE (SecIdiot)</strong> &mdash; <code>github.com/SecIdiot/FOLIAGE</code></li>
+      <li><strong>TitanLdr (SecIdiot)</strong> &mdash; <code>github.com/SecIdiot/TitanLdr</code></li>
+      <li><strong>Moneta</strong> &mdash; <code>github.com/forrest-orr/moneta</code></li>
+      <li><strong>PE-sieve</strong> &mdash; <code>github.com/hasherezade/pe-sieve</code></li>
+      <li><strong>BeaconEye</strong> &mdash; <code>github.com/CCob/BeaconEye</code></li>
+      <li><strong>Hunt-Sleeping-Beacons</strong> &mdash; <code>github.com/thefLink/Hunt-Sleeping-Beacons</code></li>
+      <li><strong>Patriot</strong> &mdash; <code>github.com/joe-desimone/patriot</code></li>
+    </ul>
+  </div>
+</div>
+
+<footer>
+  <p>aceldr-course // built for learning, not for deployment</p>
+</footer>
+
+</body>
+</html>

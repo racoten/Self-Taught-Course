@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Module 7: The Beacon Compatibility Layer - COFFLoader Course</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>&#x1F4E6;</text></svg>">
+<link rel="stylesheet" href="../../../assets/course.css">
+<style>:root{--accent:#f97316;--accent2:#ea580c;--gradient:linear-gradient(135deg,#f97316,#ea580c)}</style>
+</head>
+<body>
+<button class="hamburger" onclick="document.querySelector('nav').classList.toggle('open')">&#9776;</button>
+<nav>
+  <div class="logo"><h2>COFFLoader Course</h2><span>BOF Loader Masterclass</span></div>
+  <a class="home-link" href="../COFFLoader_index.html">&larr; Course Home</a>
+  <a class="mod-link" href="module1.html"><span class="diff d1">1</span> What Are BOFs?</a>
+  <a class="mod-link" href="module2.html"><span class="diff d1">2</span> COFF Format Deep Dive</a>
+  <a class="mod-link" href="module3.html"><span class="diff d1">3</span> The BOF API Contract</a>
+  <a class="mod-link" href="module4.html"><span class="diff d2">4</span> COFF Section Loading</a>
+  <a class="mod-link" href="module5.html"><span class="diff d2">5</span> Symbol Resolution</a>
+  <a class="mod-link" href="module6.html"><span class="diff d2">6</span> Relocation Processing</a>
+  <a class="mod-link active" href="module7.html"><span class="diff d3">7</span> Beacon Compat Layer</a>
+  <a class="mod-link" href="module8.html"><span class="diff d3">8</span> Full Chain &amp; Security</a>
+</nav>
+<main>
+<span class="diff-badge hard">Difficulty: Advanced</span>
+<h1>Module 7: The Beacon Compatibility Layer</h1>
+<p class="subtitle">Implementing Cobalt Strike's Beacon API from scratch so BOFs run outside of CS.</p>
+
+<div class="card highlight">
+<h4>Why This Module?</h4>
+<p>BOFs are written against Cobalt Strike's Beacon API. Functions like <code>BeaconPrintf</code>, <code>BeaconDataParse</code>, and <code>BeaconOutput</code> are provided by the Beacon process at runtime. When running BOFs outside of Cobalt Strike (which is the entire point of COFFLoader), someone must implement these functions. This module examines COFFLoader's <code>beacon_compatibility.c</code> -- the standalone implementations that make BOFs work without Cobalt Strike.</p>
+</div>
+
+<div class="card lab">
+<h4>Lab Files: step07-beacon-compat</h4>
+<p class="lab-desc">Replaces the stub <code>beacon_compatibility.c</code> with the full implementation: BeaconPrintf with output buffering, all data parsing functions, format buffer API, and endian-swapping BeaconFormatInt.</p>
+<ul class="file-list">
+<li><a href="../src/step07-beacon-compat/COFFLoader.h">COFFLoader.h</a></li>
+<li><a href="../src/step07-beacon-compat/COFFLoader.c">COFFLoader.c</a></li>
+<li><a href="../src/step07-beacon-compat/beacon_compatibility.h">beacon_compatibility.h</a></li>
+<li><a href="../src/step07-beacon-compat/beacon_compatibility.c">beacon_compatibility.c</a></li>
+<li><a href="../src/step07-beacon-compat/beacon.h">beacon.h</a></li>
+<li><a href="../src/step07-beacon-compat/hello_bof.c">hello_bof.c</a></li>
+<li><a href="../src/step07-beacon-compat/Makefile">Makefile</a></li>
+</ul>
+</div>
+
+<h2>Architecture of the Compatibility Layer</h2>
+<p>The compatibility layer consists of three components:</p>
+
+<table>
+<tr><th>Component</th><th>File</th><th>Purpose</th></tr>
+<tr><td>Function declarations</td><td><code>beacon_compatibility.h</code></td><td>Struct typedefs, callback constants, function prototypes, InternalFunctions extern</td></tr>
+<tr><td>Function implementations</td><td><code>beacon_compatibility.c</code></td><td>Actual C implementations of each Beacon API function</td></tr>
+<tr><td>Function table</td><td><code>InternalFunctions[30][2]</code></td><td>Name-to-pointer mapping used by process_symbol() for resolution</td></tr>
+</table>
+
+<div class="diagram">
+<h4 style="color:var(--accent);margin-bottom:15px;text-align:center">How BOF Calls Reach the Compatibility Layer</h4>
+<div class="flow">
+<div class="box">BOF code<br><code>BeaconPrintf()</code></div>
+<div class="arrow">&rarr;</div>
+<div class="box hl">CALL [rip+offset]<br><small>indirect via functionMapping</small></div>
+<div class="arrow">&rarr;</div>
+<div class="box g">beacon_compatibility.c<br><code>BeaconPrintf()</code></div>
+</div>
+</div>
+
+<h2>Output Buffering: The Global Output Buffer</h2>
+<p>In Cobalt Strike, <code>BeaconPrintf</code> and <code>BeaconOutput</code> send data back to the team server over the C2 channel.<sup>[1]</sup> In COFFLoader, output is collected in a global buffer that can be retrieved after the BOF finishes executing.<sup>[7]</sup></p>
+
+<pre><code><span class="lang-tag">C</span>// Global output buffer (beacon_compatibility.c)
+char*  beacon_compatibility_output = NULL;
+int    beacon_compatibility_size   = 0;
+int    beacon_compatibility_offset = 0;
+
+// The output buffer grows dynamically via realloc as data is appended.
+// After RunCOFF() completes, the caller retrieves output with:
+char* BeaconGetOutputData(int* outsize) {
+    char* output = beacon_compatibility_output;
+    *outsize = beacon_compatibility_offset;
+
+    // Reset for next BOF execution
+    beacon_compatibility_output = NULL;
+    beacon_compatibility_size   = 0;
+    beacon_compatibility_offset = 0;
+
+    return output;
+}</code></pre>
+
+<h2>Implementing BeaconPrintf</h2>
+<p>The most-used function in any BOF. The <code>type</code> parameter in the real Cobalt Strike Beacon selects the callback channel -- constants like <code>CALLBACK_OUTPUT</code> (0x0) and <code>CALLBACK_OUTPUT_UTF8</code> (0x20) tell the team server how to decode the data.<sup>[1]</sup> COFFLoader ignores this parameter since all output is local. The implementation does two things: prints to the console via <code>vprintf</code> for immediate visibility, and appends to a dynamically growing buffer for programmatic retrieval. A key technique in the code below is calling <code>vsnprintf(NULL, 0, fmt, args)</code> to measure the formatted string length without writing anything -- this is well-defined behavior per the C11 standard and returns the number of characters that <em>would</em> have been written.<sup>[2]</sup></p>
+
+<pre><code><span class="lang-tag">C</span>void BeaconPrintf(int type, char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+
+    // 1. Print to console (COFFLoader runs as a CLI tool)
+    vprintf(fmt, args);
+
+    va_end(args);
+    va_start(args, fmt);
+
+    // 2. Calculate required buffer size
+    int len = vsnprintf(NULL, 0, fmt, args);
+    va_end(args);
+
+    if (len <= 0) return;
+
+    // 3. Allocate/grow the output buffer
+    char* newbuf = (char*)realloc(
+        beacon_compatibility_output,
+        beacon_compatibility_offset + len + 1
+    );
+    if (newbuf == NULL) return;
+    beacon_compatibility_output = newbuf;
+
+    // 4. Format the string into the buffer
+    va_start(args, fmt);
+    vsnprintf(
+        beacon_compatibility_output + beacon_compatibility_offset,
+        len + 1,
+        fmt,
+        args
+    );
+    va_end(args);
+
+    beacon_compatibility_offset += len;
+}</code></pre>
+
+<div class="card warn">
+<h4>No CRT in the BOF, CRT in the Loader</h4>
+<p>The compatibility layer itself (beacon_compatibility.c) is compiled as part of COFFLoader, which is a normal C program with full CRT access. It freely uses <code>vprintf</code>, <code>vsnprintf</code>,<sup>[11]</sup> <code>realloc</code>, <code>calloc</code>, and <code>free</code>. The restriction on CRT usage applies only to the BOF code, not to the loader. The BOF calls Beacon API functions (which are in the loader's address space) through resolved function pointers, and those functions use the CRT internally.</p>
+</div>
+
+<h2>Implementing BeaconOutput</h2>
+<p>Unlike BeaconPrintf, BeaconOutput takes raw bytes (not a format string). It is used for binary data or pre-formatted output:</p>
+
+<pre><code><span class="lang-tag">C</span>void BeaconOutput(int type, char* data, int len) {
+    // Grow the output buffer
+    char* newbuf = (char*)realloc(
+        beacon_compatibility_output,
+        beacon_compatibility_offset + len + 1
+    );
+    if (newbuf == NULL) return;
+    beacon_compatibility_output = newbuf;
+
+    // Copy raw bytes
+    memcpy(
+        beacon_compatibility_output + beacon_compatibility_offset,
+        data,
+        len
+    );
+    beacon_compatibility_offset += len;
+    beacon_compatibility_output[beacon_compatibility_offset] = '\0';
+}</code></pre>
+
+<h2>Implementing the Data Parsing Functions</h2>
+
+<h3>BeaconDataParse</h3>
+<p>The <code>buffer + 4</code> skip is not arbitrary -- Cobalt Strike's <code>bof_pack()</code> function prepends a 4-byte little-endian total size to the argument buffer before sending it to the BOF.<sup>[12]</sup> <code>BeaconDataParse</code> skips past this prefix so that subsequent calls to <code>BeaconDataInt</code> and <code>BeaconDataExtract</code> read actual argument values.</p>
+<pre><code><span class="lang-tag">C</span>void BeaconDataParse(datap* parser, char* buffer, int size) {
+    // Sanity check
+    if (parser == NULL) return;
+
+    parser->original = buffer;
+    parser->buffer   = buffer + 4;    // skip 4-byte size prefix
+    parser->length   = size - 4;      // remaining data after prefix
+    parser->size     = size - 4;
+}</code></pre>
+
+<h3>BeaconDataInt</h3>
+<pre><code><span class="lang-tag">C</span>int BeaconDataInt(datap* parser) {
+    if (parser == NULL || parser->length < 4) return 0;
+
+    int32_t value;
+    memcpy(&value, parser->buffer, sizeof(int32_t));
+
+    parser->buffer += 4;
+    parser->length -= 4;
+
+    return value;
+}</code></pre>
+
+<h3>BeaconDataShort</h3>
+<pre><code><span class="lang-tag">C</span>short BeaconDataShort(datap* parser) {
+    if (parser == NULL || parser->length < 2) return 0;
+
+    short value;
+    memcpy(&value, parser->buffer, sizeof(short));
+
+    parser->buffer += 2;
+    parser->length -= 2;
+
+    return value;
+}</code></pre>
+
+<h3>BeaconDataExtract</h3>
+<pre><code><span class="lang-tag">C</span>char* BeaconDataExtract(datap* parser, int* size) {
+    if (parser == NULL || parser->length < 4) {
+        if (size) *size = 0;
+        return NULL;
+    }
+
+    // Read the 4-byte length prefix
+    int32_t length;
+    memcpy(&length, parser->buffer, sizeof(int32_t));
+    parser->buffer += 4;
+    parser->length -= 4;
+
+    // Return pointer to the data
+    char* data = parser->buffer;
+    if (size) *size = length;
+
+    // Advance past the data
+    parser->buffer += length;
+    parser->length -= length;
+
+    return data;
+}</code></pre>
+
+<h2>Implementing the Format Functions</h2>
+<p>The format functions build output buffers piece by piece. They are analogous to a string builder:</p>
+
+<pre><code><span class="lang-tag">C</span>void BeaconFormatAlloc(formatp* format, int maxsz) {
+    if (format == NULL) return;
+    format->original = (char*)calloc(1, maxsz);
+    format->buffer   = format->original;
+    format->length   = 0;
+    format->size     = maxsz;
+}
+
+void BeaconFormatReset(formatp* format) {
+    if (format == NULL) return;
+    memset(format->original, 0, format->size);
+    format->buffer = format->original;
+    format->length = 0;
+}
+
+void BeaconFormatFree(formatp* format) {
+    if (format == NULL) return;
+    free(format->original);
+    format->original = NULL;
+    format->buffer   = NULL;
+    format->length   = 0;
+    format->size     = 0;
+}
+
+void BeaconFormatAppend(formatp* format, char* text, int len) {
+    if (format == NULL || format->length + len > format->size) return;
+    memcpy(format->buffer, text, len);
+    format->buffer += len;
+    format->length += len;
+}
+
+void BeaconFormatPrintf(formatp* format, char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int remaining = format->size - format->length;
+    int len = vsnprintf(format->buffer, remaining, fmt, args);
+    va_end(args);
+
+    if (len > 0 && len < remaining) {
+        format->buffer += len;
+        format->length += len;
+    }
+}
+
+char* BeaconFormatToString(formatp* format, int* size) {
+    if (size) *size = format->length;
+    return format->original;
+}</code></pre>
+
+<h3>BeaconFormatInt: The Endian Swap</h3>
+<pre><code><span class="lang-tag">C</span>void BeaconFormatInt(formatp* format, int value) {
+    // Swap from little-endian (native) to big-endian (network byte order)
+    // This matches Cobalt Strike's internal data format
+    int swapped = swap_endianess(value);
+    BeaconFormatAppend(format, (char*)&swapped, sizeof(int));
+}
+
+int swap_endianess(int value) {
+    return ((value >> 24) & 0x000000FF) |
+           ((value >>  8) & 0x0000FF00) |
+           ((value <<  8) & 0x00FF0000) |
+           ((value << 24) & 0xFF000000);
+}</code></pre>
+
+<p>The endian swap in <code>BeaconFormatInt</code> converts integers from x86's native little-endian representation to big-endian, which is the standard network byte order defined by IETF convention.<sup>[3]</sup> Cobalt Strike's structured data protocol transmits integers in big-endian format, so any BOF that builds a format buffer with <code>BeaconFormatInt</code> and sends it via <code>BeaconOutput</code> expects the receiver to interpret integers in this order. COFFLoader preserves the swap for wire-format compatibility -- if you later feed COFFLoader output to a parser that expects Cobalt Strike's format, the integers will be correctly encoded.</p>
+
+<h2>Implementation Challenges</h2>
+<p>Building a faithful compatibility layer is harder than it first appears. Several subtle issues arise from the difference between running inside an implant and running as a standalone process.</p>
+
+<h3>Output Buffer Management</h3>
+<p>The global output buffer (<code>beacon_compatibility_output</code>) uses <code>realloc</code> to grow dynamically as BOFs produce output. This approach has two noteworthy concerns. First, <strong>memory fragmentation</strong>: a BOF that produces output in many small increments (e.g., enumerating hundreds of directory entries) will trigger many <code>realloc</code> calls, each potentially copying the entire buffer to a new location. In practice, this is acceptable for a CLI tool but would be problematic in a memory-constrained implant. Second, <strong>thread safety</strong>: the global variables <code>beacon_compatibility_output</code>, <code>beacon_compatibility_size</code>, and <code>beacon_compatibility_offset</code> have no synchronization. If two BOFs were executed concurrently (not a typical scenario for COFFLoader, but possible in a framework that loads multiple BOFs), their output would interleave and corrupt the buffer. A production C2 framework would need per-thread or per-BOF output buffers.</p>
+
+<h3>The va_list Double-Init Pattern</h3>
+<p>In <code>BeaconPrintf</code>, the <code>va_list</code> is initialized, consumed by <code>vprintf</code>, ended, and then re-initialized before being passed to <code>vsnprintf</code>. This is not redundant -- the C standard requires that a <code>va_list</code> be re-initialized after being consumed by a <code>v*printf</code> function, because the function may have advanced the internal pointer to an indeterminate state.<sup>[2]</sup> Omitting the second <code>va_start</code> would cause undefined behavior on most platforms, typically manifesting as garbled output or access violations.</p>
+
+<h3>Format Buffer Fixed Size</h3>
+<p>Unlike the global output buffer, the format buffer (<code>formatp</code>) has a fixed maximum size set at allocation time by <code>BeaconFormatAlloc</code>. If a BOF attempts to append more data than the allocated size, <code>BeaconFormatAppend</code> silently drops the excess rather than growing the buffer or reporting an error. This matches Cobalt Strike's behavior -- BOF authors are expected to allocate a sufficiently large format buffer upfront -- but it can be a source of subtle bugs when porting BOFs to COFFLoader if the allocation size is too small.</p>
+
+<h2>Token Impersonation and BeaconUseToken / BeaconRevertToken</h2>
+<p>Token management is one of the most operationally significant parts of the Beacon API. Many BOFs that perform Active Directory enumeration, access network shares, or query remote services need to run under a different user's security context. In Cobalt Strike, <code>BeaconUseToken</code> and <code>BeaconRevertToken</code> manage this transparently.</p>
+
+<p><code>BeaconUseToken</code> calls the Windows API function <code>ImpersonateLoggedOnUser</code>,<sup>[4]</sup> which takes a primary or impersonation token handle and applies it to the calling thread. At the kernel level, this modifies the thread's token field in the <code>ETHREAD</code> structure -- subsequent access checks by the Security Reference Monitor (SRM) evaluate the thread token instead of the process token.<sup>[6]</sup> This means any Win32 API call made by the BOF after <code>BeaconUseToken</code> -- opening files, connecting to named pipes, binding to LDAP, querying the registry -- will be evaluated against the impersonated user's privileges and group memberships rather than the loader process's identity.</p>
+
+<pre><code><span class="lang-tag">C</span>void BeaconUseToken(HANDLE token) {
+    if (!ImpersonateLoggedOnUser(token)) {
+        // Log failure -- the token handle may be invalid or
+        // the caller may lack SeImpersonatePrivilege
+    }
+}</code></pre>
+
+<p><code>BeaconRevertToken</code> calls <code>RevertToSelf</code>,<sup>[5]</sup> which removes the thread-level impersonation token and reverts the thread to using the process token for all access checks. This is critical for BOFs that temporarily elevate or change identity -- failing to revert can leave the loader process running under an unintended security context for subsequent operations.</p>
+
+<pre><code><span class="lang-tag">C</span>void BeaconRevertToken(void) {
+    RevertToSelf();
+}
+
+BOOL BeaconIsAdmin(void) {
+    BOOL isAdmin = FALSE;
+    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+    PSID adminGroup;
+
+    if (AllocateAndInitializeSid(&ntAuth, 2,
+            SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
+            0, 0, 0, 0, 0, 0, &adminGroup)) {
+        CheckTokenMembership(NULL, adminGroup, &isAdmin);
+        FreeSid(adminGroup);
+    }
+    return isAdmin;
+}</code></pre>
+
+<p>The code above shows what a complete <code>BeaconIsAdmin</code> implementation looks like using <code>CheckTokenMembership</code><sup>[9]</sup> to determine whether the current token (thread or process) includes membership in the <code>BUILTIN\Administrators</code> group. Passing <code>NULL</code> as the first argument tells the function to check the calling thread's effective token. This is the same mechanism many Windows utilities use to determine elevation status. Note that COFFLoader's actual <code>beacon_compatibility.c</code> uses a simplified stub that always returns <code>FALSE</code>, since full admin checking is not critical for a standalone testing tool. The implementation shown here is the reference pattern you would use when integrating into a production framework.</p>
+
+<h3>The toWideChar Utility</h3>
+<p>The <code>toWideChar</code> helper converts narrow strings to wide (UTF-16LE) strings using <code>MultiByteToWideChar</code>.<sup>[8]</sup> This is necessary because many Windows API functions have both ANSI (<code>*A</code>) and wide (<code>*W</code>) variants, and BOFs that call wide-character APIs need to convert their string arguments. The step07 source uses <code>CP_UTF8</code> as the code page (treating input as UTF-8), while the step08 version uses <code>CP_ACP</code> (the system's current ANSI code page). The choice depends on what encoding the BOF's input strings use:</p>
+
+<pre><code><span class="lang-tag">C</span>BOOL toWideChar(char* src, wchar_t* dst, int max) {
+    return MultiByteToWideChar(CP_ACP, 0, src, -1, dst, max);
+}</code></pre>
+
+<div class="card green">
+<h4>Extending the Compatibility Layer</h4>
+<p>The 30-slot InternalFunctions table has room for additional entries. Custom C2 frameworks that integrate COFFLoader can add their own internal functions beyond the standard Beacon API. For example, a custom output function that sends data over a different channel, or a custom token management function that integrates with the framework's credential store. The BOF just needs to call a function with a matching name, and the loader will resolve it from the table.</p>
+</div>
+
+<h2>The Complete InternalFunctions Mapping</h2>
+<p>Here is the full mapping of all Beacon API functions to their compatibility layer implementations:</p>
+
+<table>
+<tr><th>Index</th><th>Function Name</th><th>Category</th></tr>
+<tr><td>0</td><td>BeaconDataParse</td><td>Data Parsing</td></tr>
+<tr><td>1</td><td>BeaconDataInt</td><td>Data Parsing</td></tr>
+<tr><td>2</td><td>BeaconDataShort</td><td>Data Parsing</td></tr>
+<tr><td>3</td><td>BeaconDataLength</td><td>Data Parsing</td></tr>
+<tr><td>4</td><td>BeaconDataExtract</td><td>Data Parsing</td></tr>
+<tr><td>5</td><td>BeaconFormatAlloc</td><td>Formatting</td></tr>
+<tr><td>6</td><td>BeaconFormatReset</td><td>Formatting</td></tr>
+<tr><td>7</td><td>BeaconFormatFree</td><td>Formatting</td></tr>
+<tr><td>8</td><td>BeaconFormatAppend</td><td>Formatting</td></tr>
+<tr><td>9</td><td>BeaconFormatPrintf</td><td>Formatting</td></tr>
+<tr><td>10</td><td>BeaconFormatToString</td><td>Formatting</td></tr>
+<tr><td>11</td><td>BeaconFormatInt</td><td>Formatting</td></tr>
+<tr><td>12</td><td>BeaconPrintf</td><td>Output</td></tr>
+<tr><td>13</td><td>BeaconOutput</td><td>Output</td></tr>
+<tr><td>14</td><td>BeaconUseToken</td><td>Token</td></tr>
+<tr><td>15</td><td>BeaconRevertToken</td><td>Token</td></tr>
+<tr><td>16</td><td>BeaconIsAdmin</td><td>Token</td></tr>
+<tr><td>17</td><td>BeaconGetSpawnTo</td><td>Process</td></tr>
+<tr><td>18</td><td>BeaconSpawnTemporaryProcess</td><td>Process</td></tr>
+<tr><td>19</td><td>BeaconInjectProcess</td><td>Process</td></tr>
+<tr><td>20</td><td>BeaconInjectTemporaryProcess</td><td>Process</td></tr>
+<tr><td>21</td><td>BeaconCleanupProcess</td><td>Process</td></tr>
+<tr><td>22</td><td>toWideChar</td><td>Utility</td></tr>
+<tr><td>23</td><td>BeaconGetOutputData</td><td>Output</td></tr>
+<tr><td>24-29</td><td>(reserved)</td><td>Available for extensions</td></tr>
+</table>
+
+<h2>Limitations vs. Real Cobalt Strike</h2>
+<p>While COFFLoader's compatibility layer allows most BOFs to execute correctly, several Beacon API features cannot be faithfully replicated outside of the Cobalt Strike implant. Understanding these limitations is important for knowing which BOFs will work with COFFLoader and which will fail or behave differently.</p>
+
+<h3>No Sacrificial Process Spawning</h3>
+<p><code>BeaconSpawnTemporaryProcess</code> in Cobalt Strike creates a new "sacrificial" process for shellcode injection -- typically <code>rundll32.exe</code> or a configurable binary from the malleable profile.<sup>[10]</sup> The Beacon creates this process in a suspended state, injects a payload, resumes it, and reads output back through a named pipe. COFFLoader cannot replicate this workflow because it has no C2 channel to receive injected code output and no malleable profile to configure spawn-to binaries. The function exists in the compatibility table but is effectively a no-op. BOFs that rely on <code>BeaconSpawnTemporaryProcess</code> for post-exploitation (such as <code>execute-assembly</code> or <code>mimikatz</code> BOF wrappers) will not function.</p>
+
+<h3>No Pipe-Based Output Capture</h3>
+<p>In Cobalt Strike, <code>BeaconInjectProcess</code> and <code>BeaconInjectTemporaryProcess</code> set up named pipes to capture output from injected payloads. The Beacon creates a pipe, passes its write handle to the spawned process, and reads output back to relay through the C2 channel. COFFLoader's standalone architecture has no equivalent mechanism -- there is no pipe infrastructure, no output relay, and no way to collect results from a child process through the Beacon API. BOFs that call these functions will find them stubbed out.</p>
+
+<h3>No Metadata Channel or Job Tracking</h3>
+<p>Cobalt Strike's Beacon maintains separate output channels: the standard output channel for text, a screenshot channel, a keylogger channel, and a metadata channel for structured data. Each channel has its own callback type constant.<sup>[1]</sup> COFFLoader collapses all output into a single buffer regardless of the <code>type</code> parameter passed to <code>BeaconOutput</code> or <code>BeaconPrintf</code>. Additionally, Cobalt Strike tracks running BOFs as "jobs" that operators can list and kill. COFFLoader has no job table -- BOF execution is synchronous and uninterruptible once started.</p>
+
+<h3>Implications for BOF Selection</h3>
+<p>These limitations mean that COFFLoader works best with <strong>information-gathering BOFs</strong> that call Win32 APIs directly and report results through <code>BeaconPrintf</code> or <code>BeaconOutput</code>. Examples include directory listing, process enumeration, registry queries, service enumeration, and network interface listing. BOFs that depend on process injection, sacrificial processes, or multi-channel output will need modification or will not work at all. When evaluating a BOF for COFFLoader compatibility, check whether it calls any of the process-management functions (indices 17-21 in the InternalFunctions table) -- if it does, it likely depends on Cobalt Strike infrastructure that COFFLoader cannot provide.</p>
+
+<div class="quiz" id="quiz1">
+<h4>Pop Quiz: Beacon Compatibility Layer</h4>
+<div class="quiz-q" data-correct="1">
+<p>Q1: How does COFFLoader's BeaconPrintf differ from Cobalt Strike's?</p>
+<label data-opt="0"><input type="radio" name="q1_7"> It does not format strings</label>
+<label data-opt="1"><input type="radio" name="q1_7"> It prints to stdout and appends to a realloc'd buffer instead of sending over a C2 channel</label>
+<label data-opt="2"><input type="radio" name="q2_7"> It only works with ASCII, not UTF-8</label>
+<label data-opt="3"><input type="radio" name="q3_7"> It is identical -- COFFLoader links against the Cobalt Strike library</label>
+<div class="explain">In Cobalt Strike, BeaconPrintf sends formatted output over the C2 channel to the team server. In COFFLoader, the implementation uses vprintf for console output and stores the formatted text in a dynamically growing buffer (beacon_compatibility_output) that can be retrieved with BeaconGetOutputData after the BOF finishes.</div>
+</div>
+<div class="quiz-q" data-correct="0">
+<p>Q2: Why does BeaconDataParse set parser->buffer to buffer+4?</p>
+<label data-opt="0"><input type="radio" name="q2_7"> The first 4 bytes are a size prefix in Cobalt Strike's argument packing format</label>
+<label data-opt="1"><input type="radio" name="q2_7"> The first 4 bytes are a version number</label>
+<label data-opt="2"><input type="radio" name="q2_7"> It is a memory alignment requirement for 32-bit reads</label>
+<label data-opt="3"><input type="radio" name="q3_7"> The first 4 bytes are reserved for the callback type</label>
+<div class="explain">Cobalt Strike's bof_pack() function prepends a 4-byte little-endian total size to the argument buffer. BeaconDataParse skips this prefix so subsequent calls to BeaconDataInt and BeaconDataExtract read the actual argument values starting at offset 4.</div>
+</div>
+<div class="quiz-q" data-correct="2">
+<p>Q3: What does BeaconFormatInt do differently than simply appending 4 bytes?</p>
+<label data-opt="0"><input type="radio" name="q3_7"> It adds padding bytes for alignment</label>
+<label data-opt="1"><input type="radio" name="q3_7"> It compresses the integer to variable-length encoding</label>
+<label data-opt="2"><input type="radio" name="q3_7"> It swaps the integer to big-endian (network byte order) before appending</label>
+<label data-opt="3"><input type="radio" name="q3_7"> It converts the integer to its ASCII decimal representation</label>
+<div class="explain">BeaconFormatInt calls swap_endianess() to convert the native little-endian integer to big-endian (network byte order) before appending the 4 bytes. This matches Cobalt Strike's internal structured data format. The swap reverses the byte order: 0xAABBCCDD becomes 0xDDCCBBAA.</div>
+</div>
+<button class="quiz-btn" onclick="gradeQuiz('quiz1')">Check Answers</button>
+<div class="quiz-result"></div>
+</div>
+
+<h2>References</h2>
+<ol class="refs-list">
+<li id="ref-1">Cobalt Strike, "Beacon Object Files," Official Documentation. Defines the Beacon API functions, callback type constants (<code>CALLBACK_OUTPUT</code>, <code>CALLBACK_OUTPUT_OEM</code>, <code>CALLBACK_OUTPUT_UTF8</code>), and the BOF execution model.</li>
+<li id="ref-2">ISO/IEC 9899:2011 (C11 Standard), Section 7.21.6.12. Specifies that <code>vsnprintf</code> called with a NULL buffer and zero size returns the number of characters that would have been written, enabling safe buffer pre-sizing.</li>
+<li id="ref-3">IETF RFC 1700, "Assigned Numbers," J. Reynolds and J. Postel. Defines network byte order as big-endian, the convention followed by <code>BeaconFormatInt</code>'s endian swap.</li>
+<li id="ref-4">Microsoft, "ImpersonateLoggedOnUser function (securitybaseapi.h)," MSDN Documentation. Describes how the function lets a calling thread impersonate a logged-on user's security context.</li>
+<li id="ref-5">Microsoft, "RevertToSelf function (securitybaseapi.h)," MSDN Documentation. Terminates impersonation of a client application and reverts to the process token.</li>
+<li id="ref-6">Microsoft, "Access Tokens," MSDN Documentation. Explains the relationship between process tokens and thread tokens, and how the Security Reference Monitor evaluates access checks.</li>
+<li id="ref-7">TrustedSec, "COFFLoader," GitHub Repository. The reference implementation of <code>beacon_compatibility.c</code> that this module's code is based on.</li>
+<li id="ref-8">Microsoft, "MultiByteToWideChar function (stringapiset.h)," MSDN Documentation. Maps a character string to a UTF-16 (wide character) string using the specified code page.</li>
+<li id="ref-9">Microsoft, "CheckTokenMembership function (securitybaseapi.h)," MSDN Documentation. Determines whether a specified SID is enabled in the specified access token.</li>
+<li id="ref-10">Cobalt Strike, "BeaconSpawnTemporaryProcess," Documentation. Describes the sacrificial process model: creating a suspended process, injecting code, and reading output via named pipes.</li>
+<li id="ref-11">Microsoft, "vsnprintf, _vsnprintf, _vsnprintf_l," MSDN Documentation. Platform-specific behavior notes for the <code>vsnprintf</code> function on Windows, including differences from the C standard.</li>
+<li id="ref-12">Cobalt Strike, "Aggressor Script - bof_pack," Documentation. Documents the argument packing format that prepends a 4-byte little-endian size prefix to BOF argument buffers.</li>
+</ol>
+
+<h2>Further Reading</h2>
+<ul class="further-reading">
+<li><a href="https://hstechdocs.helpsystems.com/manuals/cobaltstrike/current/userguide/content/topics/beacon-object-files_main.htm">Cobalt Strike Beacon Object Files Documentation</a> &mdash; Official reference for the Beacon API contract that BOFs are written against, including data parsing, format buffers, and output functions.</li>
+<li><a href="https://github.com/trustedsec/COFFLoader">TrustedSec COFFLoader Repository</a> &mdash; The open-source COFFLoader implementation whose <code>beacon_compatibility.c</code> forms the basis of this module's analysis.</li>
+<li><a href="https://learn.microsoft.com/en-us/windows/win32/secauthz/access-tokens">Microsoft: Access Tokens (MSDN)</a> &mdash; Deep dive into Windows token architecture, thread vs. process tokens, and how impersonation affects access checks throughout the operating system.</li>
+<li><a href="https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-impersonateloggedonuser">Microsoft: ImpersonateLoggedOnUser (MSDN)</a> &mdash; Full API reference including required privileges, security implications, and interaction with <code>RevertToSelf</code>.</li>
+<li><a href="https://github.com/The-Z-Labs/bof-launcher">The-Z-Labs bof-launcher</a> &mdash; An alternative BOF execution engine written in Zig that takes a different approach to Beacon API compatibility, supporting cross-platform execution on Windows and Linux (x64, x86, ARM, AARCH64).</li>
+<li><a href="https://trustedsec.com/blog/coffloader-building-your-own-in-memory-loader-or-how-to-run-bofs">TrustedSec: COFFLoader &ndash; Building Your Own In Memory Loader</a> &mdash; Blog post walking through the design decisions behind the COFFLoader compatibility layer, including output buffering strategy and function table design.</li>
+<li><a href="https://learn.microsoft.com/en-us/windows/win32/api/stringapiset/nf-stringapiset-multibytetowidechar">Microsoft: MultiByteToWideChar (MSDN)</a> &mdash; Reference for the string conversion function used by the <code>toWideChar</code> utility, including code page selection and error handling.</li>
+</ul>
+
+<div class="nav-btns">
+<a href="module6.html">&larr; Previous: Relocation Processing</a>
+<a class="primary" href="module8.html">Next: Full Chain, Writing BOFs &amp; Security &rarr;</a>
+</div>
+</main>
+<script src="../../../assets/course.js"></script>
+</body>
+</html>
